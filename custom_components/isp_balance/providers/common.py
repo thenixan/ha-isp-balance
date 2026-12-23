@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
+from dataclasses import dataclass
+from typing import Mapping
+from urllib.parse import urlsplit
 
 import aiohttp
 from bs4 import Tag
+
+_LOGGER = logging.getLogger(__name__)
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -21,6 +28,88 @@ def new_session() -> aiohttp.ClientSession:
     to reliably extract cookies from responses.
     """
     return aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
+
+
+def sanitize_location(location: str) -> str:
+    """Strip userinfo, query and fragment from a redirect target before logging."""
+    if not location:
+        return "<none>"
+    parts = urlsplit(location)
+    if parts.hostname:
+        host = parts.hostname
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if port is not None else host
+        return f"{parts.scheme}://{netloc}{parts.path}"
+    return parts.path or "/"
+
+
+@dataclass(slots=True)
+class PortalResponse:
+    """Captured result of a single portal HTTP request."""
+
+    status: int
+    headers: Mapping[str, str]
+    cookies: dict[str, str]
+    text: str
+
+    @property
+    def location(self) -> str:
+        """Return the Location header, looking up both common spellings."""
+        return self.headers.get("Location") or self.headers.get("location") or ""
+
+
+async def request_page(
+    session: aiohttp.ClientSession,
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    data: dict[str, str] | None = None,
+) -> PortalResponse:
+    """Perform one portal request without following redirects.
+
+    Cookies are captured from the response before the response context is
+    closed, and the body is read eagerly. Transport failures are translated
+    into a builtin ConnectionError whose message carries only the exception
+    type name — never the URL, headers, form data, cookies or exception text.
+    Provider-level exceptions are raised outside this helper.
+    """
+    method_upper = method.upper()
+    try:
+        if method_upper == "GET":
+            ctx = session.get(
+                url, headers=headers, data=data, allow_redirects=False
+            )
+        elif method_upper == "POST":
+            ctx = session.post(
+                url, headers=headers, data=data, allow_redirects=False
+            )
+        else:
+            ctx = session.request(
+                method,
+                url,
+                headers=headers,
+                data=data,
+                allow_redirects=False,
+            )
+
+        async with ctx as resp:
+            cookies = {c.key: c.value for c in resp.cookies.values()}
+            text = await resp.text()
+            return PortalResponse(
+                status=resp.status,
+                headers=dict(resp.headers),
+                cookies=cookies,
+                text=text,
+            )
+    except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError) as err:
+        _LOGGER.warning("ISP portal request failed: %s", type(err).__name__)
+        raise ConnectionError(
+            f"ISP portal request failed: {type(err).__name__}"
+        ) from err
 
 
 def build_cookie_header(cookies: dict[str, str]) -> str:

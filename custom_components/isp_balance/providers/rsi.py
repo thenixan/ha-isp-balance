@@ -21,7 +21,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
@@ -32,19 +32,11 @@ from .common import (
     clean_text,
     new_session,
     parse_balance,
+    request_page,
+    sanitize_location,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def _sanitize_location(location: str) -> str:
-    """Strip query and fragment from a redirect target before logging it."""
-    if not location:
-        return "<none>"
-    parts = urlsplit(location)
-    if parts.netloc:
-        return f"{parts.scheme}://{parts.netloc}{parts.path}"
-    return parts.path or "/"
 
 
 def _redirects_to_login(location: str, login_page: str) -> bool:
@@ -53,19 +45,28 @@ def _redirects_to_login(location: str, login_page: str) -> bool:
         return False
     target = urlsplit(urljoin(login_page, location))
     login = urlsplit(login_page)
-    if target.netloc and login.netloc and target.netloc != login.netloc:
+    target_host = (target.hostname or "").lower()
+    login_host = (login.hostname or "").lower()
+    if target_host != login_host:
         return False
+
     path = target.path.rstrip("/") or "/"
     login_path = login.path.rstrip("/") or "/"
+
     if target.query:
-        query = target.query.lower()
-        if "task=user.login" in query:
+        query = {
+            key.lower(): [value.lower() for value in values]
+            for key, values in parse_qs(
+                target.query, keep_blank_values=True
+            ).items()
+        }
+        if "user.login" in query.get("task", []):
             return True
-    if path == login_path:
-        return True
-    if path in ("/", "/index.php"):
-        return True
-    return False
+        return "com_users" in query.get("option", []) and "login" in query.get(
+            "view", []
+        )
+
+    return path in ("/", "/index.php", login_path)
 
 
 # ---------------------------------------------------------------------------
@@ -264,18 +265,27 @@ class RsiProvider(ISPProvider):
         async with new_session() as session:
             # Step 1: GET the login page — collect the session cookie and the
             # hidden fields (per-request CSRF token name plus `return`).
-            async with session.get(
-                self._endpoints.login_page, headers=headers, allow_redirects=False
-            ) as resp:
-                if resp.status >= 400:
-                    _LOGGER.warning(
-                        "Login page returned HTTP %s; treating as transient portal failure",
-                        resp.status,
-                    )
-                    raise ConnectionError(f"ISP portal returned HTTP {resp.status}")
+            page = await request_page(
+                session, "GET", self._endpoints.login_page, headers=headers
+            )
+            if 300 <= page.status < 400:
+                _LOGGER.warning(
+                    "Login page redirected unexpectedly (HTTP %s -> %s)",
+                    page.status,
+                    sanitize_location(page.location),
+                )
+                raise ConnectionError(
+                    f"Login page redirected unexpectedly (HTTP {page.status})"
+                )
+            if page.status >= 400:
+                _LOGGER.warning(
+                    "Login page returned HTTP %s; treating as transient portal failure",
+                    page.status,
+                )
+                raise ConnectionError(f"ISP portal returned HTTP {page.status}")
 
-                cookies = {c.key: c.value for c in resp.cookies.values()}
-                hidden = _extract_hidden_fields(await resp.text())
+            cookies = dict(page.cookies)
+            hidden = _extract_hidden_fields(page.text)
 
             # Step 2: POST the credentials alongside the scraped hidden fields.
             form_data = {
@@ -284,51 +294,57 @@ class RsiProvider(ISPProvider):
                 "password": password,
             }
 
-            async with session.post(
+            result = await request_page(
+                session,
+                "POST",
                 self._endpoints.login_post,
                 data=form_data,
                 headers={**headers, "Cookie": build_cookie_header(cookies)},
-                allow_redirects=False,
-            ) as resp:
-                if resp.status >= 400:
-                    _LOGGER.warning(
-                        "Login POST returned HTTP %s; treating as transient portal failure",
-                        resp.status,
-                    )
-                    raise ConnectionError(f"Login returned HTTP {resp.status}")
+            )
+            if result.status >= 400:
+                _LOGGER.warning(
+                    "Login POST returned HTTP %s; treating as transient portal failure",
+                    result.status,
+                )
+                raise ConnectionError(f"Login returned HTTP {result.status}")
 
-                # Joomla regenerates the session id on a successful login.
-                for cookie in resp.cookies.values():
-                    cookies[cookie.key] = cookie.value
+            # Joomla regenerates the session id on a successful login.
+            cookies.update(result.cookies)
 
             # Step 3: Joomla 303s on both success and failure, so the only
             # reliable signal is whether the cabinet is now reachable.
-            async with session.get(
+            cabinet = await request_page(
+                session,
+                "GET",
                 self._endpoints.cabinet,
                 headers={**headers, "Cookie": build_cookie_header(cookies)},
-                allow_redirects=False,
-            ) as resp:
-                if 300 <= resp.status < 400:
-                    location = resp.headers.get("Location", "")
-                    safe_location = _sanitize_location(location)
-                    if _redirects_to_login(location, self._endpoints.login_page):
-                        raise AuthenticationError("Invalid credentials")
+            )
+            if 300 <= cabinet.status < 400:
+                location = cabinet.location
+                safe_location = sanitize_location(location)
+                if _redirects_to_login(location, self._endpoints.login_page):
                     _LOGGER.warning(
-                        "Cabinet redirected unexpectedly (HTTP %s -> %s)",
-                        resp.status,
+                        "Cabinet redirected to login (HTTP %s -> %s); credentials rejected",
+                        cabinet.status,
                         safe_location,
                     )
-                    raise ConnectionError(
-                        f"Unexpected redirect to {safe_location}"
-                    )
-                if resp.status >= 400:
-                    _LOGGER.warning(
-                        "Cabinet returned HTTP %s; treating as transient portal failure",
-                        resp.status,
-                    )
-                    raise ConnectionError(f"Cabinet returned HTTP {resp.status}")
+                    raise AuthenticationError("Invalid credentials")
+                _LOGGER.warning(
+                    "Cabinet redirected unexpectedly (HTTP %s -> %s)",
+                    cabinet.status,
+                    safe_location,
+                )
+                raise ConnectionError(
+                    f"Unexpected redirect to {safe_location}"
+                )
+            if cabinet.status >= 400:
+                _LOGGER.warning(
+                    "Cabinet returned HTTP %s; treating as transient portal failure",
+                    cabinet.status,
+                )
+                raise ConnectionError(f"Cabinet returned HTTP {cabinet.status}")
 
-                html = await resp.text()
+            html = cabinet.text
 
         if _contains_login_form(html):
             raise AuthenticationError("Invalid credentials")
@@ -349,29 +365,36 @@ class RsiProvider(ISPProvider):
         }
 
         async with new_session() as session:
-            async with session.get(
-                self._endpoints.cabinet, headers=headers, allow_redirects=False
-            ) as resp:
-                # A logged-out request for the cabinet is bounced to the
-                # login page, which is how an expired session surfaces.
-                if 300 <= resp.status < 400:
-                    location = resp.headers.get("Location", "")
-                    safe_location = _sanitize_location(location)
+            page = await request_page(
+                session, "GET", self._endpoints.cabinet, headers=headers
+            )
+            # A logged-out request for the cabinet is bounced to the
+            # login page, which is how an expired session surfaces.
+            if 300 <= page.status < 400:
+                location = page.location
+                safe_location = sanitize_location(location)
+                if _redirects_to_login(location, self._endpoints.login_page):
                     _LOGGER.warning(
-                        "Cabinet redirected (HTTP %s -> %s); session expired",
-                        resp.status,
+                        "Cabinet redirected to login (HTTP %s -> %s); session expired",
+                        page.status,
                         safe_location,
                     )
                     raise AuthenticationError("Session expired")
+                _LOGGER.warning(
+                    "Cabinet redirected unexpectedly (HTTP %s -> %s)",
+                    page.status,
+                    safe_location,
+                )
+                raise ConnectionError(f"Unexpected redirect to {safe_location}")
 
-                if resp.status >= 400:
-                    _LOGGER.warning(
-                        "Cabinet returned HTTP %s; treating as transient portal failure",
-                        resp.status,
-                    )
-                    raise ConnectionError(f"Cabinet returned HTTP {resp.status}")
+            if page.status >= 400:
+                _LOGGER.warning(
+                    "Cabinet returned HTTP %s; treating as transient portal failure",
+                    page.status,
+                )
+                raise ConnectionError(f"Cabinet returned HTTP {page.status}")
 
-                html = await resp.text()
+            html = page.text
 
         # Joomla can also serve the login form with a 200 if the menu item is
         # public but its content is not.
