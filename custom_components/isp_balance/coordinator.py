@@ -21,6 +21,7 @@ from .const import (
     CONF_USERNAME,
     DEFAULT_UPDATE_INTERVAL_MINUTES,
     DOMAIN,
+    MAX_AUTH_FAILURES_BEFORE_REAUTH,
     UPDATE_JITTER_MINUTES,
     ProviderId,
 )
@@ -52,6 +53,8 @@ class ISPBalanceCoordinator(DataUpdateCoordinator[BalanceData]):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         provider_id = ProviderId(entry.data[CONF_PROVIDER])
         self._provider = get_provider(provider_id)
+        # Consecutive failed automatic re-authentications (in-memory only).
+        self._auth_failures = 0
 
         super().__init__(
             hass,
@@ -68,10 +71,15 @@ class ISPBalanceCoordinator(DataUpdateCoordinator[BalanceData]):
         try:
             data = await self._provider.fetch_balance(auth_token)
         except AuthenticationError:
-            _LOGGER.debug("Session expired, attempting automatic re-authentication")
+            _LOGGER.warning(
+                "Stored session was rejected by the ISP portal; "
+                "attempting automatic re-authentication"
+            )
             data = await self._reauthenticate_and_retry()
         except Exception as err:
             raise UpdateFailed(f"Error fetching balance: {err}") from err
+
+        self._auth_failures = 0
 
         # Re-randomize interval so successive polls don't synchronize
         self.update_interval = _jittered_interval()
@@ -86,14 +94,34 @@ class ISPBalanceCoordinator(DataUpdateCoordinator[BalanceData]):
         try:
             auth_result = await self._provider.authenticate(username, password)
         except AuthenticationError as err:
-            # Credentials themselves are invalid — require manual reauth
+            self._auth_failures += 1
+            _LOGGER.warning(
+                "Automatic re-authentication failed (%s/%s consecutive failures): %s",
+                self._auth_failures,
+                MAX_AUTH_FAILURES_BEFORE_REAUTH,
+                err,
+            )
+            if self._auth_failures < MAX_AUTH_FAILURES_BEFORE_REAUTH:
+                # Retry on the next poll instead of prompting the user yet.
+                raise UpdateFailed(
+                    "Automatic re-authentication failed, will retry"
+                ) from err
+            self._auth_failures = 0
             raise ConfigEntryAuthFailed(
                 "Automatic re-authentication failed — credentials may have changed"
             ) from err
         except Exception as err:
+            # Transient portal/network problem — do not count this against the
+            # stored credentials.
+            _LOGGER.warning(
+                "Automatic re-authentication failed with a transient error: %s",
+                err,
+            )
             raise UpdateFailed(
                 f"Re-authentication failed: {err}"
             ) from err
+
+        self._auth_failures = 0
 
         # Persist the new token in the config entry
         self.hass.config_entries.async_update_entry(
@@ -109,6 +137,9 @@ class ISPBalanceCoordinator(DataUpdateCoordinator[BalanceData]):
             # Re-auth succeeded (credentials are valid) but the new session
             # isn't active yet — transient server-side issue.
             # Retry on the next polling interval instead of locking the user out.
+            _LOGGER.warning(
+                "Balance fetch after re-authentication still rejected: %s", err
+            )
             raise UpdateFailed(
                 "Session not yet active after re-authentication, will retry"
             ) from err

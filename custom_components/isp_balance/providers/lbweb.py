@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -24,6 +24,16 @@ from .common import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+_LOGIN_FORM_MARKERS = ("LoginForm[login]", "LoginForm[password]", "Неверное имя пользователя")
+
+
+def _sanitize_location(location: str) -> str:
+    """Strip query and fragment from a redirect target before logging it."""
+    if not location:
+        return "<none>"
+    parts = urlsplit(location)
+    return f"{parts.path or '/'}" if not parts.netloc else f"{parts.scheme}://{parts.netloc}{parts.path}"
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +114,15 @@ class LbWebProvider(ISPProvider):
             async with session.get(
                 self._endpoints.sign_in, headers=headers, allow_redirects=False
             ) as resp:
+                if 300 <= resp.status < 400:
+                    _LOGGER.warning(
+                        "Login page redirected unexpectedly (HTTP %s -> %s)",
+                        resp.status,
+                        _sanitize_location(resp.headers.get("Location", "")),
+                    )
+                    raise ConnectionError(
+                        f"Login page redirected unexpectedly (HTTP {resp.status})"
+                    )
                 if resp.status >= 400:
                     raise ConnectionError(
                         f"ISP portal returned HTTP {resp.status}"
@@ -117,14 +136,21 @@ class LbWebProvider(ISPProvider):
                     if cookie.key == "YII_CSRF_TOKEN":
                         csrf_token = unquote(cookie.value)
 
+            if csrf_token is None:
+                _LOGGER.warning(
+                    "Login page did not provide a CSRF cookie; aborting login attempt"
+                )
+                raise ConnectionError(
+                    "Login page did not provide a CSRF cookie"
+                )
+
             # Step 2: POST login form with credentials and decoded CSRF token.
             form_data: dict[str, str] = {
                 "LoginForm[login]": username,
                 "LoginForm[password]": password,
                 "yt0": "Войти",
+                "YII_CSRF_TOKEN": csrf_token,
             }
-            if csrf_token is not None:
-                form_data["YII_CSRF_TOKEN"] = csrf_token
 
             async with session.post(
                 self._endpoints.sign_in,
@@ -132,8 +158,33 @@ class LbWebProvider(ISPProvider):
                 headers={**headers, "Cookie": build_cookie_header(cookies)},
                 allow_redirects=False,
             ) as resp:
-                if 400 <= resp.status < 500:
+                if resp.status == 401:
                     raise AuthenticationError("Invalid credentials")
+
+                if 400 <= resp.status < 500:
+                    # 400 (expired CSRF), 403 (WAF), 419, 429 (rate limit) —
+                    # portal-side / transient problems, not bad credentials.
+                    _LOGGER.warning(
+                        "Login rejected with HTTP %s; treating as transient portal failure",
+                        resp.status,
+                    )
+                    raise ConnectionError(f"Login returned HTTP {resp.status}")
+
+                if resp.status >= 500:
+                    _LOGGER.warning(
+                        "Login returned HTTP %s; treating as transient portal failure",
+                        resp.status,
+                    )
+                    raise ConnectionError(f"Login returned HTTP {resp.status}")
+
+                if 300 <= resp.status < 400:
+                    location = resp.headers.get("Location", "")
+                    if "site/login" in location:
+                        raise AuthenticationError("Invalid credentials")
+                else:
+                    body = await resp.text()
+                    if any(marker in body for marker in _LOGIN_FORM_MARKERS):
+                        raise AuthenticationError("Invalid credentials")
 
                 for cookie in resp.cookies.values():
                     cookies[cookie.key] = cookie.value
@@ -159,11 +210,28 @@ class LbWebProvider(ISPProvider):
             ) as resp:
                 if 300 <= resp.status < 400:
                     location = resp.headers.get("Location", "")
+                    safe_location = _sanitize_location(location)
                     if "site/login" in location:
+                        _LOGGER.warning(
+                            "Dashboard redirected to login (HTTP %s -> %s); session expired",
+                            resp.status,
+                            safe_location,
+                        )
                         raise AuthenticationError("Session expired")
-                    raise ConnectionError(f"Unexpected redirect to {location}")
+                    _LOGGER.warning(
+                        "Dashboard redirected unexpectedly (HTTP %s -> %s)",
+                        resp.status,
+                        safe_location,
+                    )
+                    raise ConnectionError(
+                        f"Unexpected redirect to {safe_location}"
+                    )
 
                 if resp.status >= 400:
+                    _LOGGER.warning(
+                        "Dashboard returned HTTP %s; treating as transient portal failure",
+                        resp.status,
+                    )
                     raise ConnectionError(
                         f"Dashboard returned HTTP {resp.status}"
                     )

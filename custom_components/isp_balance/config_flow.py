@@ -150,6 +150,8 @@ class ISPBalanceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             except AuthenticationError:
                 errors["base"] = "invalid_auth"
+            except (ConnectionError, aiohttp.ClientError):
+                errors["base"] = "cannot_connect"
             except Exception:  # noqa: BLE001
                 errors["base"] = "unknown"
             else:

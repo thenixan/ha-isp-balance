@@ -21,6 +21,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
@@ -34,6 +35,37 @@ from .common import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _sanitize_location(location: str) -> str:
+    """Strip query and fragment from a redirect target before logging it."""
+    if not location:
+        return "<none>"
+    parts = urlsplit(location)
+    if parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}{parts.path}"
+    return parts.path or "/"
+
+
+def _redirects_to_login(location: str, login_page: str) -> bool:
+    """Return True if a redirect target is the RSI login page."""
+    if not location:
+        return False
+    target = urlsplit(urljoin(login_page, location))
+    login = urlsplit(login_page)
+    if target.netloc and login.netloc and target.netloc != login.netloc:
+        return False
+    path = target.path.rstrip("/") or "/"
+    login_path = login.path.rstrip("/") or "/"
+    if target.query:
+        query = target.query.lower()
+        if "task=user.login" in query:
+            return True
+    if path == login_path:
+        return True
+    if path in ("/", "/index.php"):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +268,10 @@ class RsiProvider(ISPProvider):
                 self._endpoints.login_page, headers=headers, allow_redirects=False
             ) as resp:
                 if resp.status >= 400:
+                    _LOGGER.warning(
+                        "Login page returned HTTP %s; treating as transient portal failure",
+                        resp.status,
+                    )
                     raise ConnectionError(f"ISP portal returned HTTP {resp.status}")
 
                 cookies = {c.key: c.value for c in resp.cookies.values()}
@@ -255,6 +291,10 @@ class RsiProvider(ISPProvider):
                 allow_redirects=False,
             ) as resp:
                 if resp.status >= 400:
+                    _LOGGER.warning(
+                        "Login POST returned HTTP %s; treating as transient portal failure",
+                        resp.status,
+                    )
                     raise ConnectionError(f"Login returned HTTP {resp.status}")
 
                 # Joomla regenerates the session id on a successful login.
@@ -269,9 +309,29 @@ class RsiProvider(ISPProvider):
                 allow_redirects=False,
             ) as resp:
                 if 300 <= resp.status < 400:
-                    raise AuthenticationError("Invalid credentials")
+                    location = resp.headers.get("Location", "")
+                    safe_location = _sanitize_location(location)
+                    if _redirects_to_login(location, self._endpoints.login_page):
+                        raise AuthenticationError("Invalid credentials")
+                    _LOGGER.warning(
+                        "Cabinet redirected unexpectedly (HTTP %s -> %s)",
+                        resp.status,
+                        safe_location,
+                    )
+                    raise ConnectionError(
+                        f"Unexpected redirect to {safe_location}"
+                    )
                 if resp.status >= 400:
+                    _LOGGER.warning(
+                        "Cabinet returned HTTP %s; treating as transient portal failure",
+                        resp.status,
+                    )
                     raise ConnectionError(f"Cabinet returned HTTP {resp.status}")
+
+                html = await resp.text()
+
+        if _contains_login_form(html):
+            raise AuthenticationError("Invalid credentials")
 
         return AuthResult(
             auth_token=json.dumps(cookies, separators=(",", ":")),
@@ -295,9 +355,20 @@ class RsiProvider(ISPProvider):
                 # A logged-out request for the cabinet is bounced to the
                 # login page, which is how an expired session surfaces.
                 if 300 <= resp.status < 400:
+                    location = resp.headers.get("Location", "")
+                    safe_location = _sanitize_location(location)
+                    _LOGGER.warning(
+                        "Cabinet redirected (HTTP %s -> %s); session expired",
+                        resp.status,
+                        safe_location,
+                    )
                     raise AuthenticationError("Session expired")
 
                 if resp.status >= 400:
+                    _LOGGER.warning(
+                        "Cabinet returned HTTP %s; treating as transient portal failure",
+                        resp.status,
+                    )
                     raise ConnectionError(f"Cabinet returned HTTP {resp.status}")
 
                 html = await resp.text()
@@ -305,6 +376,9 @@ class RsiProvider(ISPProvider):
         # Joomla can also serve the login form with a 200 if the menu item is
         # public but its content is not.
         if _contains_login_form(html):
+            _LOGGER.warning(
+                "Cabinet returned the login form with HTTP 200; session expired"
+            )
             raise AuthenticationError("Session expired")
 
         return _parse_cabinet(html)

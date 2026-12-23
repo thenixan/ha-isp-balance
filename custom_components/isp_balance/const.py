@@ -38,3 +38,7 @@ CONF_AUTH_TOKEN = "auth_token"
 # Coordinator defaults
 DEFAULT_UPDATE_INTERVAL_MINUTES = 60
 UPDATE_JITTER_MINUTES = 5
+
+# Consecutive failed automatic re-authentications before the user is prompted
+# to enter a new password.
+MAX_AUTH_FAILURES_BEFORE_REAUTH = 3
