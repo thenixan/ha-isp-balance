@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import aiohttp
@@ -99,7 +100,12 @@ class ISPBalanceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             except AuthenticationError:
                 errors["base"] = "invalid_auth"
-            except (ConnectionError, aiohttp.ClientError):
+            except (
+                ConnectionError,
+                aiohttp.ClientError,
+                TimeoutError,
+                asyncio.TimeoutError,
+            ):
                 errors["base"] = "cannot_connect"
             except Exception:  # noqa: BLE001
                 errors["base"] = "unknown"
@@ -150,6 +156,13 @@ class ISPBalanceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             except AuthenticationError:
                 errors["base"] = "invalid_auth"
+            except (
+                ConnectionError,
+                aiohttp.ClientError,
+                TimeoutError,
+                asyncio.TimeoutError,
+            ):
+                errors["base"] = "cannot_connect"
             except Exception:  # noqa: BLE001
                 errors["base"] = "unknown"
             else:
