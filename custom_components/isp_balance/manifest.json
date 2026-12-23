@@ -1,6 +1,7 @@
 {
   "domain": "isp_balance",
   "name": "ISP Balance",
+  "categories": ["local_services"],
   "codeowners": ["@thenixan"],
   "config_flow": true,
   "dependencies": [],
