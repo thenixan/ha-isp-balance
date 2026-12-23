@@ -36,7 +36,7 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 def _fallback_location(location: str) -> str:
     """Best-effort sanitized location when urlsplit rejects the input."""
-    text = _CONTROL_RE.sub("", location.strip())
+    text = _CONTROL_RE.sub("", location).strip()
     for sep in ("?", "#"):
         idx = text.find(sep)
         if idx != -1:
