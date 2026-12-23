@@ -175,9 +175,8 @@ class LbWebProvider(ISPProvider):
                 location = result.location
                 if "site/login" in location:
                     raise AuthenticationError("Invalid credentials")
-            else:
-                if any(marker in result.text for marker in _LOGIN_FORM_MARKERS):
-                    raise AuthenticationError("Invalid credentials")
+            elif any(marker in result.text for marker in _LOGIN_FORM_MARKERS):
+                raise AuthenticationError("Invalid credentials")
 
             for key, value in result.cookies.items():
                 cookies[key] = value

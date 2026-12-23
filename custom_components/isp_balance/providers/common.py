@@ -37,12 +37,15 @@ def sanitize_location(location: str) -> str:
     parts = urlsplit(location)
     if parts.hostname:
         host = parts.hostname
+        if ":" in host:
+            host = f"[{host}]"
         try:
             port = parts.port
         except ValueError:
             port = None
         netloc = f"{host}:{port}" if port is not None else host
-        return f"{parts.scheme}://{netloc}{parts.path}"
+        prefix = f"{parts.scheme}:" if parts.scheme else ""
+        return f"{prefix}//{netloc}{parts.path}"
     return parts.path or "/"
 
 
@@ -57,8 +60,11 @@ class PortalResponse:
 
     @property
     def location(self) -> str:
-        """Return the Location header, looking up both common spellings."""
-        return self.headers.get("Location") or self.headers.get("location") or ""
+        """Return the Location header, matched case-insensitively."""
+        for key, value in self.headers.items():
+            if key.lower() == "location":
+                return value
+        return ""
 
 
 async def request_page(
@@ -105,7 +111,13 @@ async def request_page(
                 cookies=cookies,
                 text=text,
             )
-    except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError) as err:
+    except (
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+        TimeoutError,
+        OSError,
+        UnicodeDecodeError,
+    ) as err:
         _LOGGER.warning("ISP portal request failed: %s", type(err).__name__)
         raise ConnectionError(
             f"ISP portal request failed: {type(err).__name__}"
