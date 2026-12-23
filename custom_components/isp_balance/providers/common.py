@@ -30,12 +30,13 @@ def new_session() -> aiohttp.ClientSession:
     return aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
 
 
-_USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@")
+_USERINFO_RE = re.compile(r"^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/]*@")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _fallback_location(location: str) -> str:
     """Best-effort sanitized location when urlsplit rejects the input."""
-    text = location.strip()
+    text = _CONTROL_RE.sub("", location.strip())
     for sep in ("?", "#"):
         idx = text.find(sep)
         if idx != -1:
