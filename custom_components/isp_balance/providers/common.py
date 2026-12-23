@@ -30,23 +30,41 @@ def new_session() -> aiohttp.ClientSession:
     return aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
 
 
+_USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@")
+
+
+def _fallback_location(location: str) -> str:
+    """Best-effort sanitized location when urlsplit rejects the input."""
+    text = location.strip()
+    for sep in ("?", "#"):
+        idx = text.find(sep)
+        if idx != -1:
+            text = text[:idx]
+    text = _USERINFO_RE.sub(r"\1", text)
+    return text or "/"
+
+
 def sanitize_location(location: str) -> str:
     """Strip userinfo, query and fragment from a redirect target before logging."""
     if not location:
         return "<none>"
-    parts = urlsplit(location)
-    if parts.hostname:
-        host = parts.hostname
-        if ":" in host:
-            host = f"[{host}]"
-        try:
-            port = parts.port
-        except ValueError:
-            port = None
-        netloc = f"{host}:{port}" if port is not None else host
-        prefix = f"{parts.scheme}:" if parts.scheme else ""
-        return f"{prefix}//{netloc}{parts.path}"
-    return parts.path or "/"
+    try:
+        parts = urlsplit(location)
+        hostname = parts.hostname
+        if hostname:
+            host = hostname
+            if ":" in host:
+                host = f"[{host}]"
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            netloc = f"{host}:{port}" if port is not None else host
+            prefix = f"{parts.scheme}:" if parts.scheme else ""
+            return f"{prefix}//{netloc}{parts.path}"
+        return parts.path or "/"
+    except ValueError:
+        return _fallback_location(location)
 
 
 @dataclass(slots=True)
@@ -63,7 +81,7 @@ class PortalResponse:
         """Return the Location header, matched case-insensitively."""
         for key, value in self.headers.items():
             if key.lower() == "location":
-                return value
+                return value if isinstance(value, str) else ""
         return ""
 
 
@@ -117,6 +135,7 @@ async def request_page(
         TimeoutError,
         OSError,
         UnicodeDecodeError,
+        LookupError,
     ) as err:
         _LOGGER.warning("ISP portal request failed: %s", type(err).__name__)
         raise ConnectionError(
